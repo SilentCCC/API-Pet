@@ -49,14 +49,30 @@ async function run() {
     contextIsolation:true,nodeIntegration:false,offscreen:true,backgroundThrottling:false}});
   await window.loadFile(path.join(__dirname,'../src/renderer/index.html'));
   const execute = code => window.webContents.executeJavaScript(code);
+  await execute(`window.replyBody = selector => {const copy=document.querySelector(selector).cloneNode(true);copy.querySelectorAll('.chat-elapsed').forEach(node=>node.remove());return copy.textContent;};true`);
   const waitFor = expression => execute(`(async()=>{for(let i=0;i<150;i++){if(${expression})return;await new Promise(r=>setTimeout(r,20));}throw new Error(${JSON.stringify(expression)});})()`);
   await waitFor(`$('chatSite') && $('chatSite').onchange`);
   await execute(`(async()=>{$('openChat').click();$('chatSite').value='test';$('chatSite').onchange();$('chatKey').value='0';await $('chatKey').onchange();})()`);
   const submit = async () => {await execute(`$('chatInput').value='test';$('chatForm').requestSubmit()`);await waitFor('!chatSending');};
   await submit();
+  await execute(`window.textCopies=[];window.failTextCopy=false;Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>{if(window.failTextCopy)throw new Error('Test text copy failure');window.textCopies.push(text)}}});true`);
+  await execute(`document.querySelector('.chat-entry.user .chat-copy-text').onclick()`);
+  assert.deepEqual(await execute(`window.textCopies`), ['test']);
+  await execute(`document.querySelector('.chat-entry.assistant .chat-copy-text').onclick()`);
+  assert.equal(await execute(`window.textCopies.at(-1)`), 'before  between  after  end');
+  assert.equal(await execute(`window.textCopies.some(text=>text.includes('base64')||text.includes('耗时'))`), false);
+  assert.equal(await execute(`$('toast').textContent`), '已复制');
+  assert.equal(await execute(`(() => {
+    const entry=document.querySelector('.chat-entry.assistant'),bubble=entry.querySelector('.chat-message'),actions=entry.querySelector('.chat-message-actions'),time=actions.querySelector('.chat-elapsed'),copy=actions.querySelector('.chat-copy-text');
+    return !bubble.contains(actions) && actions.firstElementChild===time && actions.lastElementChild===copy && !!copy.querySelector('svg') && copy.title==='复制文本' && copy.textContent==='' && actions.getBoundingClientRect().top>=bubble.getBoundingClientRect().bottom && Math.abs(actions.getBoundingClientRect().right-bubble.getBoundingClientRect().right)<1;
+  })()`), true);
+  await execute(`window.failTextCopy=true;document.querySelector('.chat-entry.assistant .chat-copy-text').onclick()`);
+  assert.match(await execute(`$('toast').textContent`), /Test text copy failure/);
+  assert.equal(await execute(`document.querySelector('.chat-entry.assistant .chat-copy-text').disabled`), false);
+  await execute(`window.failTextCopy=false`);
   await waitFor(`Array.from(document.querySelectorAll('.chat-inline-image')).every(img=>img.complete&&img.naturalWidth>0)`);
   assert.equal(await execute(`document.querySelectorAll('.chat-inline-image').length`),3);
-  assert.equal(await execute(`document.querySelector('.chat-message.assistant').textContent`),'before  between  after  end');
+  assert.equal(await execute(`replyBody('.chat-message.assistant')`),'before  between  after  end');
   assert.equal(await execute(`chatHistory.at(-1).content`),'before [图片] between [图片] after [图片] end');
   assert.equal(await execute(`Boolean(window.modelHtmlExecuted)`),false);
   assert.equal(await execute(`JSON.stringify(chatHistory).includes('base64')`),false);
@@ -99,7 +115,8 @@ async function run() {
   await submit();
   await waitFor(`document.querySelector('.chat-inline-image')?.naturalWidth>0`);
   assert.equal(await execute(`chatHistory.at(-1).content`),'[图片]');
-  assert.equal(await execute(`document.querySelector('.chat-message.assistant').textContent`),'');
+  assert.equal(await execute(`replyBody('.chat-message.assistant')`),'');
+  assert.equal(await execute(`document.querySelector('.chat-entry.assistant .chat-copy-text')===null`), true, 'Image-only replies have no text copy action');
   for(const height of [430,320]) {
     await execute(`document.documentElement.style.setProperty('--panel-height','${height}px')`);
     await new Promise(resolve=>setTimeout(resolve,100));
@@ -114,17 +131,29 @@ async function run() {
   reply='before data:image/png;base64,YQ== after';
   await submit();
   await waitFor(`document.querySelector('.chat-inline-image-error')`);
-  assert.equal(await execute(`document.querySelector('.chat-message.assistant').textContent`),'before [图片无法显示] after');
+  assert.equal(await execute(`replyBody('.chat-message.assistant')`),'before [图片无法显示] after');
   assert.equal(await execute(`chatHistory.at(-1).content`),'before [图片] after');
   reply='**normal Markdown**\n```js\nconst x = 1;\n```';
   await submit();
-  assert.equal(await execute(`document.querySelector('.chat-message.assistant:last-child').textContent`),reply);
+  assert.equal(await execute(`replyBody('.chat-entry:last-child .chat-message.assistant')`),reply);
+  await execute(`document.querySelector('.chat-entry:last-child .chat-copy-text').onclick()`);
+  assert.equal(await execute(`window.textCopies.at(-1)`), reply, 'Markdown and code retain exact line breaks');
+  await execute(`$('chatInput').value='**用户文字**\\n第二行';$('chatForm').requestSubmit()`);
+  await waitFor('!chatSending');
+  await execute(`Array.from(document.querySelectorAll('.chat-entry.user .chat-copy-text')).at(-1).onclick()`);
+  assert.equal(await execute(`window.textCopies.at(-1)`), '**用户文字**\n第二行');
+  for (const height of [430, 320]) {
+    await execute(`document.documentElement.style.setProperty('--panel-height','${height}px');$('chatMessages').scrollTop=$('chatMessages').scrollHeight`);
+    assert.equal(await execute(`Array.from(document.querySelectorAll('.chat-entry')).every(entry=>{const bubble=entry.querySelector('.chat-message'),actions=entry.querySelector('.chat-message-actions');return !actions || (actions.getBoundingClientRect().top>=bubble.getBoundingClientRect().bottom && entry.scrollWidth<=entry.clientWidth)})`), true);
+    window.webContents.invalidate();await new Promise(resolve=>setTimeout(resolve,100));
+    fs.writeFileSync(path.join(output, 'text-copy-'+height+'.png'), (await window.webContents.capturePage()).toPNG());
+  }
   const png=fs.readFileSync(path.join(__dirname,'../src/renderer/assets/pet-normal.png'));
   reply=`data:image/jpeg;base64,${png.toString('base64')}`;
   await submit();
-  await waitFor(`document.querySelector('.chat-message.assistant:last-child img')?.naturalWidth>0`);
+  await waitFor(`document.querySelector('.chat-entry:last-child .chat-message.assistant img')?.naturalWidth>0`);
   menuAction='保存图片';
-  await execute(`document.querySelector('.chat-message.assistant:last-child img').oncontextmenu(new MouseEvent('contextmenu',{cancelable:true}))`);
+  await execute(`document.querySelector('.chat-entry:last-child .chat-message.assistant img').oncontextmenu(new MouseEvent('contextmenu',{cancelable:true}))`);
   assert.ok(saveOptions.at(-1).defaultPath.endsWith('.png'));
   assert.deepEqual(fs.readFileSync(savedPath),png,'PNG save preserves original bytes despite declared JPEG');
   fs.writeFileSync(resultPath,JSON.stringify({passed:true,output,checks:['both protocols','ordered multiple image formats','actual sample and incorrect MIME','no model HTML execution','Blob resource conversion','clean history and following request','preview and clearing resources','invalid image and unchanged normal Markdown','430px and 320px layout screenshots','save and copy menu on inline and enlarged images','exact original PNG and JPEG bytes and extensions','bitmap copy','menu and save cancellation','save and copy errors','invalid IPC data']},null,2));

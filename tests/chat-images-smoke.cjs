@@ -133,6 +133,28 @@ async function run() {
     $('addChatImage').click();
     return clicked;
   })()`), true);
+  await execute(`window.pasteChat = (files=[],text='',target=$('chatInput')) => {
+    const data=new DataTransfer();files.forEach(file=>data.items.add(file));if(text)data.setData('text/plain',text);
+    const event=new ClipboardEvent('paste',{bubbles:true,cancelable:true,clipboardData:data});target.dispatchEvent(event);return event.defaultPrevented;
+  };true`);
+  assert.equal(await execute(`pasteChat([], '普通文字')`), false, 'Text-only paste keeps native behavior');
+  assert.equal(await execute(`pasteChat([testImage()], '', $('quickEntry'))`), false, 'Other inputs do not receive chat attachments');
+  assert.equal(await execute(`pasteChat([testImage()])`), true);
+  await execute(`waitImages()`);
+  assert.equal(await execute(`chatImages.length===1 && $('chatAttachments').children.length===1 && document.querySelector('#chatAttachments img').naturalWidth>0`), true);
+  assert.equal(requests.length, 0, 'Paste must never send a request');
+  await execute(`document.querySelector('#chatAttachments button').click();$('chatInput').value='前替换后';$('chatInput').setSelectionRange(1,3)`);
+  assert.equal(await execute(`pasteChat([testImage()], '图文')`), true);
+  await execute(`waitImages()`);
+  assert.equal(await execute(`$('chatInput').value`), '前图文后');
+  assert.equal(await execute(`chatImages.length`), 1, 'items and files must not add duplicate images');
+  await execute(`document.querySelector('#chatAttachments button').click();$('chatInput').value='';chatSending=true;pasteChat([testImage()]);chatSending=false`);
+  assert.equal(await execute(`chatImages.length`), 0, 'Do not attach images during active requests');
+  await execute(`pasteChat([new File(['bad'],'bad.png',{type:'image/png'}),new File([new Uint8Array(10*1024*1024+1)],'large.png',{type:'image/png'})]);waitImages()`);
+  assert.equal(await execute(`chatImages.length`), 0, 'Pasted corrupt and oversized images use upload validation');
+  await execute(`pasteChat(Array.from({length:5},testImage));waitImages()`);
+  assert.equal(await execute(`chatImages.length`), 4, 'Pasted images share the four-image limit');
+  await execute(`chatImages=[];renderChatAttachments()`);
   await execute(`(async () => {
     const data = new DataTransfer(); data.items.add(testImage());
     $('chatImageFiles').files = data.files;
@@ -153,6 +175,9 @@ async function run() {
   assert.equal(await execute(`$('chatAttachments').children.length`), 2);
   assert.equal(await execute(`chatPanel.classList.contains('drag-over')`), false);
   await execute(`$('chatMode').value = 'image'; $('chatMode').dispatchEvent(new Event('change'));`);
+  await execute(`pasteChat([testImage()]);waitImages()`);
+  assert.equal(await execute(`chatImages.length`), 3, 'Drawing mode accepts pasted reference images');
+  await execute(`$('chatAttachments').lastElementChild.querySelector('button').click()`);
   assert.equal(await execute(`getComputedStyle($('chatFormat')).display`), 'none');
   assert.equal(await execute(`$('sendChat').disabled`), false);
   assert.equal(await execute(`$('drawingParameters').classList.contains('hidden')`), false);
@@ -181,6 +206,8 @@ async function run() {
     for (let i = 0; i < 50 && chatSending; i++) await new Promise(resolve => setTimeout(resolve, 20));
   })()`);
   await submit('Describe this image');
+  assert.equal(await execute(`(() => {const message=document.querySelector('.chat-entry:last-child .chat-message.assistant'),time=message.parentElement.querySelector('.chat-elapsed');return /^耗时 \\d+\\.\\d{2} 秒$/.test(time.textContent) && parseFloat(getComputedStyle(time).fontSize)<parseFloat(getComputedStyle(message).fontSize) && getComputedStyle(time).textAlign==='right' && !JSON.stringify(chatHistory).includes('耗时')})()`), true);
+  assert.equal(await execute(`document.querySelectorAll('.chat-entry.user .chat-elapsed,.chat-message.pending + .chat-message-actions').length`), 0);
   assert.equal(requests.length, 1);
   assert.equal(await execute(`$('chatSite').disabled`), false);
   assert.ok(Array.isArray(requests[0].body.input));
@@ -209,6 +236,7 @@ async function run() {
   assert.equal(await execute(`$('chatAttachments').children.length`), 4);
   failNext = true;
   await submit('Retry me');
+  assert.equal(await execute(`document.querySelector('.chat-entry:last-child .chat-message.error + .chat-message-actions .chat-elapsed')!==null`), true);
   assert.equal(await execute(`$('chatInput').value`), 'Retry me');
   assert.equal(await execute(`$('chatAttachments').children.length`), 4);
   assert.equal(await execute(`$('sendChat').disabled`), false);
@@ -252,6 +280,7 @@ async function run() {
   assert.equal(drawingRequests[0].size, '2048x1152');
   assert.equal(await execute(`chatHistory.length`), historyCount);
   assert.equal(await execute(`document.querySelectorAll('.generated-image').length`), 1);
+  assert.equal(await execute(`(() => {const message=document.querySelector('.generated-message'),time=message.parentElement.querySelector('.chat-elapsed');return message.parentElement.lastElementChild.contains(time) && !message.contains(time) && parseFloat(time.textContent.replace('耗时 ',''))>=0.07 && parseFloat(getComputedStyle(time).fontSize)<parseFloat(getComputedStyle(message).fontSize) && getComputedStyle(time).textAlign==='right'})()`), true);
   assert.equal(await execute(`document.querySelector('.generation-warning').textContent.includes('Partial test failure')`), true);
   await execute(`(async () => {
     const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 });
@@ -285,6 +314,7 @@ async function run() {
   assert.equal(await execute(`$('chatModelLabel').textContent.includes('文生图')`), true);
   drawingFailure = true;
   await execute(`(async () => { await addChatImages([testImage()]); $('chatInput').value = 'Retry drawing'; $('chatForm').requestSubmit(); for (let i=0; i<100 && chatSending; i++) await new Promise(resolve => setTimeout(resolve,20)); })()`);
+  assert.equal(await execute(`document.querySelector('.chat-entry:last-child .chat-message.error + .chat-message-actions .chat-elapsed')!==null`), true);
   assert.equal(await execute(`$('chatInput').value`), 'Retry drawing');
   assert.equal(await execute(`chatImages.length`), 1);
   assert.equal(await execute(`$('sendChat').disabled`), false);

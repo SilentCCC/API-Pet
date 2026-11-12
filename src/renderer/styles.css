@@ -37,6 +37,7 @@
 .chat-message.user{margin-left:auto;background:#e86f94;color:#fff;border-bottom-right-radius:4px}
 .chat-message.assistant{margin-right:auto;background:#fff;color:#513948;border:1px solid #f0dfe5;border-bottom-left-radius:4px}
 .chat-message.pending{color:#a37c8e;background:#fff4f8}
+.chat-entry{max-width:88%;margin:7px 0}.chat-entry.user{margin-left:auto}.chat-entry>.chat-message{max-width:100%;margin:0}.chat-message-actions{display:flex;align-items:center;justify-content:flex-end;gap:6px;min-height:18px;margin-top:3px;color:#a17c8e}.chat-elapsed{font-size:10px;line-height:1.4;color:#a17c8e;text-align:right;white-space:nowrap}.chat-copy-text{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;padding:3px;border:0;border-radius:4px;background:transparent;color:inherit;cursor:pointer}.chat-copy-text:hover{color:#85586d;background:#f8edf2}.chat-copy-text:focus-visible{outline:2px solid #e98aa6;outline-offset:1px}.chat-copy-text:disabled{opacity:.5;cursor:wait}
 .chat-message.error{margin-right:auto;color:#c55f72;background:#fff0f2;border:1px solid #f4cbd4}
 .chat-form{display:flex;align-items:flex-end;gap:8px;border-top:1px solid #f0dfe5;padding-top:10px}
 .chat-mode{flex:0 0 54px;width:54px;height:38px;border:1px solid #ecdbe4;border-radius:8px;padding:0 3px;background:#fff;color:#684b5c;font:12px Segoe UI,Microsoft YaHei,sans-serif;cursor:pointer}.chat-mode:focus-visible{outline:2px solid #e98aa6;outline-offset:1px}.chat-mode:disabled{opacity:.65;cursor:wait}

@@ -1390,6 +1390,8 @@ async function changeChatFormat() {
 function appendChatMessage(role, text, images = []) {
   const list = $('chatMessages');
   list.querySelector('.chat-empty')?.remove();
+  const entry = document.createElement('div');
+  entry.className = `chat-entry ${role.split(' ')[0]}`;
   const message = document.createElement('div');
   message.className = `chat-message ${role}`;
   message.textContent = text;
@@ -1404,12 +1406,47 @@ function appendChatMessage(role, text, images = []) {
     });
     message.appendChild(gallery);
   }
-  list.appendChild(message);
+  entry.appendChild(message);
+  list.appendChild(entry);
+  if (role === 'user') addChatTextCopy(message, text);
   list.scrollTop = list.scrollHeight;
   return message;
 }
 function extractChatText(payload) {
   return ChatMessageParser.extractText(payload);
+}
+function chatMessageActions(message) {
+  const entry = message.parentElement;
+  let actions = entry.querySelector('.chat-message-actions');
+  if (!actions) {
+    actions = document.createElement('div');
+    actions.className = 'chat-message-actions';
+    entry.appendChild(actions);
+  }
+  return actions;
+}
+function addChatTextCopy(message, text) {
+  if (!text?.trim()) return;
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'chat-copy-text';
+  button.title = '复制文本';
+  button.setAttribute('aria-label', '复制文本');
+  button.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></svg>';
+  button.onclick = async () => {
+    button.disabled = true;
+    try { await navigator.clipboard.writeText(text); toast('已复制'); }
+    catch (error) { toast(`复制失败：${error.message || error}`); }
+    finally { button.disabled = false; }
+  };
+  chatMessageActions(message).appendChild(button);
+}
+function showChatElapsed(message, milliseconds) {
+  const elapsed = document.createElement('div');
+  elapsed.className = 'chat-elapsed';
+  elapsed.textContent = `耗时 ${(Math.max(0, milliseconds) / 1000).toFixed(2)} 秒`;
+  chatMessageActions(message).prepend(elapsed);
+  $('chatMessages').scrollTop = $('chatMessages').scrollHeight;
 }
 function renderChatReply(message, parsed) {
   message.replaceChildren();
@@ -1454,6 +1491,7 @@ function renderChatReply(message, parsed) {
     };
     message.appendChild(preview);
   }
+  addChatTextCopy(message, parsed.segments.filter(segment => segment.type === 'text').map(segment => segment.text).join(''));
   $('chatMessages').scrollTop = $('chatMessages').scrollHeight;
 }
 async function sendChatMessage(text) {
@@ -1556,8 +1594,11 @@ async function handleDrawingSubmit(text) {
   appendChatMessage('user', text, images);
   const pending = appendChatMessage('assistant pending', images.length ? '正在根据参考图生成…' : '正在生成图片…');
   providerTestsActive += 1; updatePetAnimation();
+  const startedAt = performance.now();
+  let elapsed;
   try {
     const result = await window.apiPet.generateImages(request);
+    elapsed = performance.now() - startedAt;
     if (!result.ok) throw new Error(result.error || '绘图失败');
     showGeneratedImages(pending, result.images);
     if (result.errors?.length) {
@@ -1570,6 +1611,7 @@ async function handleDrawingSubmit(text) {
     $('chatInput').value = [text, $('chatInput').value].filter(Boolean).join('\n');
     chatImages = images;
   } finally {
+    showChatElapsed(pending, elapsed ?? performance.now() - startedAt);
     chatSending = false;
     providerTestsActive = Math.max(0, providerTestsActive - 1); updatePetAnimation();
     renderChatAttachments(); renderChatTargetMenu(); $('chatInput').focus();
@@ -1646,6 +1688,22 @@ function addChatImages(files) {
   return chatImageQueue;
 }
 function setupChatImageUpload() {
+  $('chatInput').addEventListener('paste', event => {
+    const data = event.clipboardData;
+    if (!data) return;
+    let images = Array.from(data.items || []).filter(item => item.kind === 'file' && item.type.startsWith('image/')).map(item => item.getAsFile()).filter(Boolean);
+    if (!images.length) images = Array.from(data.files || []).filter(file => file.type.startsWith('image/'));
+    if (!images.length) return;
+    event.preventDefault();
+    const text = data.getData('text/plain');
+    if (text) {
+      const input = $('chatInput');
+      input.setRangeText(text, input.selectionStart, input.selectionEnd, 'end');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    if (chatSending) { toast('请等待当前请求完成后再粘贴图片'); return; }
+    addChatImages(images);
+  });
   $('addChatImage').onclick = () => $('chatImageFiles').click();
   $('chatImageFiles').onchange = event => {
     addChatImages(event.target.files);
@@ -1687,8 +1745,11 @@ async function handleChatSubmit(event) {
   $('chatMode').disabled = true;
   sendButton.textContent = '请求中…';
   const pending = appendChatMessage('assistant pending', '正在思考…');
+  const startedAt = performance.now();
+  let elapsed;
   try {
     const answer = await sendChatMessage(text);
+    elapsed = performance.now() - startedAt;
     pending.className = 'chat-message assistant';
     renderChatReply(pending, answer);
     chatHistory.push({ role: 'assistant', content: answer.historyText });
@@ -1699,6 +1760,7 @@ async function handleChatSubmit(event) {
     input.value = [text, input.value].filter(Boolean).join('\n');
     chatImages = images;
   } finally {
+    showChatElapsed(pending, elapsed ?? performance.now() - startedAt);
     chatSending = false;
     renderChatAttachments();
     renderChatTargetMenu();

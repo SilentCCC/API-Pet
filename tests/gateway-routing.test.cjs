@@ -5,6 +5,7 @@ const http = require('node:http');
 const path = require('node:path');
 const vm = require('node:vm');
 const { prepareGatewayRequest, translateGatewayResponse } = require('../src/gateway-format');
+const { geminiBaseUrls } = require('../src/gemini-format');
 const { test } = require('node:test');
 
 const source = fs.readFileSync(path.join(__dirname, '../src/main.js'), 'utf8');
@@ -21,7 +22,7 @@ async function gateway(t, options = {}) {
   const state = { routingEnabled: true, routingMode: 'unified', routes: {}, providers: [provider], unifiedKey: 'test-local-key',
     unifiedRoute: { providerId: 'test', model: 'upstream-model', format: options.legacyFormat }, ...options.state };
   const calls = [];
-  const context = vm.createContext({ state, prepareGatewayRequest, translateGatewayResponse, http: options.remoteAddress ? { createServer: handler => http.createServer((req, res) => {
+  const context = vm.createContext({ state, prepareGatewayRequest, translateGatewayResponse, geminiBaseUrls, http: options.remoteAddress ? { createServer: handler => http.createServer((req, res) => {
       Object.defineProperty(req.socket, 'remoteAddress', {value:options.remoteAddress,configurable:true});
       return handler(req,res);
     }) } : http, PORT: 0, Buffer, console, mainWindow: null,
@@ -134,8 +135,8 @@ test('format settings validate, persist independently and roll back on save fail
   const start = source.indexOf("ipcMain.handle('set-routing-request-format'");
   vm.runInContext(source.slice(start, source.indexOf("ipcMain.handle('set-unified-route'", start)), context);
   const save = (enabled, format, group) => handlers['set-routing-request-format'](null, { enabled, format }, group);
-  save(true, 'responses', 1); save(true, 'chat/completions', 2);
-  assert.equal(saved.requestFormat, 'responses');
+  save(true, 'gemini', 1); save(true, 'chat/completions', 2);
+  assert.equal(saved.requestFormat, 'gemini');
   assert.equal(saved.secondaryRouting.requestFormat, 'chat/completions');
   assert.equal(saved.chatFormat, 'chat/completions');
   assert.throws(() => save(true, 'bad', 1), /不支持/);
@@ -230,6 +231,220 @@ test('converted SSE reaches real HTTP clients in their original protocol', async
     assert.match(data, responses ? /chat.completion.chunk/ : /event: response.output_text.delta/);
     assert.match(data, responses ? /\[DONE\]/ : /event: response.completed/);
   }
+});
+
+test('fixed Gemini route uses native URLs and returns JSON or SSE in either client format', async t => {
+  const provider = { id: 'gemini', requestUrl: 'https://upstream.test/v1beta/v1', models: ['gemini-4-neon'],
+    apiKeys: [{ key: 'gemini-upstream-key' }] };
+  const { send, calls, context } = await gateway(t, { state: { requestFormatEnabled: true, requestFormat: 'gemini',
+    providers: [provider], unifiedRoute: { providerId: provider.id, apiKey: 'gemini-upstream-key', model: 'gemini-4-neon' } } });
+  context.providerBaseUrls = () => ['https://upstream.test/v1beta/v1', 'https://upstream.test/v1beta'];
+  const content = { candidates: [{ content: { parts: [{ text: '你好' }] } }] };
+  const terminal = { candidates: [{ finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 2, totalTokenCount: 5 } };
+  context.fetch = async (url, request) => {
+    calls.push({ url, headers: { ...request.headers }, body: JSON.parse(request.body) });
+    if (url.includes(':streamGenerateContent')) return new Response([content, terminal].map(frame => `data: ${JSON.stringify(frame)}\n\n`).join(''),
+      { headers: { 'Content-Type': 'text/event-stream' } });
+    return Response.json({ ...terminal, candidates: [{ ...content.candidates[0], finishReason: 'STOP' }] });
+  };
+  for (const endpoint of ['/responses', '/chat/completions']) {
+    const responses = endpoint === '/responses';
+    const input = responses ? { input: 'question', instructions: 'Answer briefly', client_metadata: { session_id: 'test-session' } }
+      : { messages: [{ role: 'system', content: 'Answer briefly' }, { role: 'user', content: 'question' }] };
+    for (const stream of [false, true]) {
+      const result = await send(endpoint, { model: 'Pet model', stream, ...input });
+      assert.equal(result.status, 200, await result.clone().text());
+      const method = stream ? 'streamGenerateContent?alt=sse' : 'generateContent';
+      assert.deepEqual(calls.at(-1), { url: `https://upstream.test/v1beta/models/gemini-4-neon:${method}`,
+        headers: { Authorization: 'Bearer gemini-upstream-key', 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+        body: { contents: [{ role: 'user', parts: [{ text: 'question' }] }], systemInstruction: { parts: [{ text: 'Answer briefly' }] } } });
+      if (stream) {
+        const data = await result.text();
+        assert.match(result.headers.get('content-type'), /text\/event-stream/);
+        const frames = data.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
+        const deltas = responses ? frames.filter(frame => frame.type === 'response.output_text.delta').map(frame => frame.delta)
+          : frames.map(frame => frame.choices[0]?.delta.content).filter(Boolean);
+        assert.deepEqual(deltas, ['你好']);
+        assert.match(data, responses ? /event: response.completed/ : /\[DONE\]/);
+        assert.doesNotMatch(data, /response\.failed|api_pet_format_error/);
+      } else {
+        const data = await result.json();
+        assert.equal(data.model, 'Pet model');
+        assert.equal(responses ? data.output[0].content[0].text : data.choices[0].message.content, '你好');
+        assert.equal(data.usage.total_tokens, 5);
+      }
+    }
+  }
+  assert.equal(calls.length, 4);
+});
+
+test('Gemini functions preserve the native call ID and thought signature on the next Responses request', async t => {
+  const { send, calls, context } = await gateway(t, { state: { requestFormatEnabled: true, requestFormat: 'gemini' } });
+  context.fetch = async (url, request) => {
+    calls.push(JSON.parse(request.body));
+    if (url.includes(':streamGenerateContent')) {
+      const parts = [{ text: 'Need a lookup', thought: true },
+        { functionCall: { id: 'gemini-call', name: 'lookup', args: { query: 'test' } }, thought_signature: 'c2ln' }];
+      const chunk = { candidates: [{ content: { parts }, finishReason: 'STOP' }] };
+      return new Response(`data: ${JSON.stringify(chunk)}\n\n`, { headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    return Response.json({ candidates: [{ content: { parts: [{ text: 'done' }] }, finishReason: 'STOP' }] });
+  };
+  const tool = { type: 'function', name: 'lookup', parameters: { type: 'object', properties: { query: { type: 'string' } } } };
+  const first = await send('/responses', { model: 'Pet model', input: 'look it up', tools: [tool], tool_choice: 'required', stream: true });
+  assert.equal(first.status, 200);
+  const frames = (await first.text()).split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
+  const { output } = frames.find(frame => frame.type === 'response.completed').response;
+  const { call_id, name, arguments: args } = output.find(item => item.type === 'function_call');
+  assert.ok(frames.some(frame => frame.type === 'response.function_call_arguments.delta'));
+  assert.equal(name, 'lookup');
+  assert.equal(args, '{"query":"test"}');
+  assert.deepEqual(calls[0].tools, [{ functionDeclarations: [{ name: 'lookup', parametersJsonSchema: tool.parameters }] }]);
+  assert.deepEqual(calls[0].toolConfig, { functionCallingConfig: { mode: 'ANY' } });
+  const next = await send('/responses', { model: 'Pet model', tools: [tool], input: [
+    { role: 'user', content: 'look it up' }, output.find(item => item.type === 'reasoning'),
+    { type: 'function_call', call_id, name, arguments: args },
+    { type: 'function_call_output', call_id, output: '{"value":42}' }
+  ] });
+  assert.equal(next.status, 200);
+  assert.equal((await next.json()).output[0].content[0].text, 'done');
+  assert.deepEqual(calls[1].contents.slice(1), [
+    { role: 'model', parts: [{ functionCall: { id: 'gemini-call', name: 'lookup', args: { query: 'test' } }, thought_signature: 'c2ln' }] },
+    { role: 'user', parts: [{ functionResponse: { id: 'gemini-call', name: 'lookup', response: { value: 42 } } }] }
+  ]);
+});
+
+test('Gemini restores namespaced Responses tools and replays their native names in history', async t => {
+  const { send, calls, context } = await gateway(t, { state: { requestFormatEnabled: true, requestFormat: 'gemini' } });
+  const lookup = { type: 'function', name: 'lookup', parameters: { type: 'object' } };
+  const tools = [
+    lookup,
+    { type: 'namespace', name: 'a', description: 'Group A', tools: [lookup, { type: 'custom', name: 'note', description: 'Reads a note' }] },
+    { type: 'namespace', name: 'b', description: 'Group B', tools: [lookup] }
+  ];
+  context.fetch = async (url, request) => {
+    const body = JSON.parse(request.body);
+    calls.push(body);
+    const isFollowup = body.contents.some(content => content.parts.some(part => part.functionResponse));
+    const [, lookupA, noteA, lookupB] = body.tools[0].functionDeclarations;
+    const parts = isFollowup ? [{ text: 'done' }] : [
+      { functionCall: { name: lookupB.name, args: { query: 'B' } }, thoughtSignature: 'b-signature' },
+      { functionCall: { name: noteA.name, args: { input: 'example note' } } },
+      { functionCall: { name: lookupA.name, args: { query: 'A' } } }
+    ];
+    const payload = { candidates: [{ content: { parts }, finishReason: 'STOP' }] };
+    return url.includes(':streamGenerateContent')
+      ? new Response('data: ' + JSON.stringify(payload) + '\n\n', { headers: { 'Content-Type': 'text/event-stream' } })
+      : Response.json(payload);
+  };
+  for (const stream of [true, false]) {
+    const result = await send('/responses', { model: 'Pet model', input: 'look it up', tools, stream });
+    assert.equal(result.status, 200, await result.clone().text());
+    let output;
+    if (stream) {
+      const events = (await result.text()).split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
+      output = events.find(event => event.type === 'response.completed').response.output;
+      const added = events.filter(event => event.type === 'response.output_item.added');
+      assert.deepEqual(added.map(event => event.item.namespace), ['b', 'a', 'a']);
+      assert.equal(events.find(event => event.type === 'response.custom_tool_call_input.delta').delta, 'example note');
+    } else ({ output } = await result.json());
+    assert.deepEqual(output.map(({ name, namespace, type }) => ({ name, namespace, type })), [
+      { name: 'lookup', namespace: 'b', type: 'function_call' },
+      { name: 'note', namespace: 'a', type: 'custom_tool_call' },
+      { name: 'lookup', namespace: 'a', type: 'function_call' }
+    ]);
+    assert.equal(output[1].input, 'example note');
+    assert.equal(Object.hasOwn(output[1], 'arguments'), false);
+  }
+  const names = calls[0].tools[0].functionDeclarations.map(tool => tool.name);
+  assert.equal(names[0], 'lookup');
+  assert.equal(new Set(names).size, 4);
+  assert.ok(names.every(name => /^[a-zA-Z_][a-zA-Z0-9_]{0,63}$/.test(name)));
+
+  const first = await send('/responses', { model: 'Pet model', input: 'look it up', tools, tool_choice: { type: 'function', namespace: 'b', name: 'lookup' } });
+  assert.equal(first.status, 200);
+  const { output } = await first.json();
+  assert.deepEqual(calls[2].toolConfig.functionCallingConfig, { mode: 'ANY', allowedFunctionNames: [names[3]] });
+  const next = await send('/responses', { model: 'Pet model', tools, input: [
+    { role: 'user', content: 'look it up' }, ...output,
+    ...output.map(call => ({ type: call.type + '_output', call_id: call.call_id, output: 'done' }))
+  ] });
+  assert.equal(next.status, 200, await next.clone().text());
+  const [, model, toolResults] = calls[3].contents;
+  assert.deepEqual(model.parts.map(part => part.functionCall.name), [names[3], names[2], names[1]]);
+  assert.equal(model.parts[0].thoughtSignature, 'b-signature');
+  assert.deepEqual(model.parts[1].functionCall.args, { input: 'example note' });
+  assert.deepEqual(toolResults.parts.map(part => part.functionResponse.name), [names[3], names[2], names[1]]);
+});
+
+test('Gemini web search returns Responses citations and accepts search history on the next request', async t => {
+  const { send, calls, context } = await gateway(t, { state: { requestFormatEnabled: true, requestFormat: 'gemini' } });
+  const url = 'https://example.test/source';
+  const answer = '🚀 测试来源';
+  const part = { content: { parts: [{ text: answer }] } };
+  const grounded = { finishReason: 'STOP', groundingMetadata: {
+    webSearchQueries: ['test source'], groundingChunks: [{ web: { uri: url, title: 'Example' } }],
+    groundingSupports: [{ segment: { startIndex: Buffer.byteLength('🚀 '), endIndex: Buffer.byteLength(answer), text: '测试来源' }, groundingChunkIndices: [0, 0] }]
+  } };
+  context.fetch = async (target, request) => {
+    calls.push(JSON.parse(request.body));
+    if (target.includes(':streamGenerateContent')) {
+      const frames = [part, grounded].map(candidate => 'data: ' + JSON.stringify({ candidates: [candidate] }) + '\n\n');
+      return new Response(frames.join(''), { headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    return Response.json({ candidates: [{ ...part, ...grounded }] });
+  };
+  const webSearch = { type: 'web_search', external_web_access: true, search_context_size: 'medium' };
+  const tools = [{ type: 'function', name: 'lookup' }, webSearch];
+  const annotation = { type: 'url_citation', start_index: 2, end_index: 6, url, title: 'Example' };
+  let lastOutput;
+  for (const stream of [true, false]) {
+    const result = await send('/responses', { model: 'Pet model', input: 'find a source', stream, tools, include: ['web_search_call.action.sources'] });
+    assert.equal(result.status, 200, await result.clone().text());
+    if (stream) {
+      const events = (await result.text()).split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
+      assert.deepEqual(events.find(event => event.type === 'response.output_text.annotation.added').annotation, annotation);
+      assert.ok(events.some(event => event.type === 'response.output_item.done' && event.item.type === 'web_search_call'));
+      lastOutput = events.find(event => event.type === 'response.completed').response.output;
+    } else ({ output: lastOutput } = await result.json());
+    assert.deepEqual(lastOutput.find(item => item.type === 'message').content[0].annotations, [annotation]);
+    assert.deepEqual(lastOutput.find(item => item.type === 'web_search_call').action.sources, [{ type: 'url', url }]);
+    assert.deepEqual(calls.at(-1).tools, [{ functionDeclarations: [{ name: 'lookup' }] }, { googleSearch: {} }]);
+  }
+  const next = await send('/responses', { model: 'Pet model', tools, input: [
+    { role: 'user', content: 'find a source' }, ...lastOutput, { role: 'user', content: 'summarize' }
+  ] });
+  assert.equal(next.status, 200, await next.clone().text());
+  const { output } = await next.json();
+  assert.equal(Object.hasOwn(output.find(item => item.type === 'web_search_call').action, 'sources'), false);
+  assert.deepEqual(calls[2].contents, [
+    { role: 'user', parts: [{ text: 'find a source' }] },
+    { role: 'model', parts: [{ text: answer }] },
+    { role: 'user', parts: [{ text: 'summarize' }] }
+  ]);
+});
+
+test('Gemini gateway omits optional cached or disabled search, and enforces explicit search restrictions', async t => {
+  const { send, calls } = await gateway(t, { state: { requestFormatEnabled: true, requestFormat: 'gemini' },
+    response: () => Response.json({ candidates: [{ content: { parts: [{ text: 'test reply' }] }, finishReason: 'STOP' }] }) });
+  const body = { model: 'Pet model', input: 'question' };
+  const webSearch = { type: 'web_search' };
+  for (const extra of [{ tools: [{ ...webSearch, external_web_access: false }] }, { tools: [webSearch], tool_choice: 'none' }]) {
+    const result = await send('/responses', { ...body, ...extra });
+    assert.equal(result.status, 200);
+    await result.json();
+    assert.equal(Object.hasOwn(calls.at(-1).body, 'tools'), false);
+  }
+  for (const [extra, message] of [
+    [{ tools: [{ ...webSearch, filters: { allowed_domains: ['example.test'] } }] }, /域名限制/],
+    [{ tools: [webSearch], tool_choice: { type: 'web_search' } }, /无法强制/],
+    [{ tools: [{ ...webSearch, external_web_access: false }], tool_choice: 'required' }, /无法强制/]
+  ]) {
+    const result = await send('/responses', { ...body, ...extra });
+    assert.equal(result.status, 400);
+    assert.match((await result.json()).error.message, message);
+  }
+  assert.equal(calls.length, 2);
 });
 
 test('site Key route maps the local API Pet Key to the selected site Key', async t => {
@@ -470,9 +685,11 @@ test('third group migrates disabled with a unique Key and preserves all saved gr
   assert.equal(loaded.thirdRouting.requestFormatEnabled, false);
   assert.equal(new Set([loaded.unifiedKey, loaded.secondaryRouting.unifiedKey, loaded.thirdRouting.unifiedKey]).size, 3);
   saved = JSON.parse(JSON.stringify(loaded));
+  saved.chatFormat = 'gemini';
   saved.thirdRouting.routingEnabled = true; saved.thirdRouting.lanAccess = true;
-  saved.thirdRouting.requestFormatEnabled = true; saved.thirdRouting.requestFormat = 'chat/completions';
+  saved.thirdRouting.requestFormatEnabled = true; saved.thirdRouting.requestFormat = 'gemini';
   const reloaded = context.loadState();
+  assert.equal(reloaded.chatFormat, 'gemini');
   assert.deepEqual(JSON.parse(JSON.stringify(reloaded.thirdRouting)), saved.thirdRouting);
   assert.deepEqual(JSON.parse(JSON.stringify(reloaded.secondaryRouting)), saved.secondaryRouting);
   saved.thirdRouting.unifiedKey = saved.secondaryRouting.unifiedKey;

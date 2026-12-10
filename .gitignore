@@ -18,12 +18,13 @@ temp/
 .DS_Store
 Thumbs.db
 
-# Local application state
+# Local application state and Electron session data
 api-pet.json
-**/api-pet.json
 userData/
 user-data/
 sessions/
+/Partitions/
+/account-sessions/
 
 # Environment files and private credentials
 .env

@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { test } = require('node:test');
+const { geminiRequest, geminiBaseUrls, geminiToCompletion } = require('../src/gemini-format');
 
 const source = fs.readFileSync(path.join(__dirname, '../src/main.js'), 'utf8');
 const start = source.indexOf('async function directChatRequest(');
@@ -12,7 +13,7 @@ function chat(responses, bases = ['https://chat.test/v1', 'https://chat.test']) 
   const calls = [], results = [], events = [];
   const provider = { id: 'test', name: 'Test site', models: ['test-model'], apiKey: 'test-key' };
   const context = vm.createContext({
-    state: { providers: [provider] },
+    state: { providers: [provider] }, geminiRequest, geminiBaseUrls, geminiToCompletion,
     providerModels: item => item.models,
     providerBaseUrls: () => bases,
     selectProviderApiKey: item => item.apiKey,
@@ -28,10 +29,26 @@ function chat(responses, bases = ['https://chat.test/v1', 'https://chat.test']) 
   vm.runInContext(source.slice(start, end), context);
   return {
     calls, results, events,
-    send: format => context.directChatRequest({ providerId: 'test', model: 'test-model', format,
-      messages: [{ role: 'user', content: 'hello' }], input: 'hello' })
+    send: (format, overrides = {}) => context.directChatRequest({ providerId: 'test', model: 'test-model', format,
+      messages: [{ role: 'user', content: 'hello' }], input: 'hello', ...overrides })
   };
 }
+
+test('Gemini chat sends history and image attachments to the native endpoint, then reads the text reply', async () => {
+  const { send, calls, results } = chat([Response.json({ candidates: [{
+    content: { parts: [{ text: 'Native reply' }] }, finishReason: 'STOP'
+  }] })], ['https://chat.test/v1beta/v1', 'https://chat.test/v1beta']);
+  const payload = await send('gemini', { messages: [
+    { role: 'user', content: 'earlier question' }, { role: 'assistant', content: 'earlier reply' },
+    { role: 'user', content: [{ type: 'text', text: 'current question' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,YWJj' } }] }
+  ] });
+  assert.deepEqual(calls, [{ url: 'https://chat.test/v1beta/models/test-model:generateContent', body: { contents: [
+    { role: 'user', parts: [{ text: 'earlier question' }] }, { role: 'model', parts: [{ text: 'earlier reply' }] },
+    { role: 'user', parts: [{ text: 'current question' }, { inlineData: { mimeType: 'image/png', data: 'YWJj' } }] }
+  ] } }]);
+  assert.equal(payload.choices[0].message.content, 'Native reply');
+  assert.deepEqual(results, [true]);
+});
 
 for (const format of ['responses', 'chat/completions']) {
   test(`${format}: upstream errors retain their message without reading the body twice`, async () => {

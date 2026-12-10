@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
+const { geminiRequest, geminiBaseUrls, geminiToCompletion } = require('../src/gemini-format');
 
 const output = path.join(require('node:os').tmpdir(), 'api-pet-chat-images-check');
 fs.mkdirSync(output, { recursive: true });
@@ -56,6 +57,7 @@ ipcMain.handle('set-chat-format', async (_event, format) => {
   return formatHandlers['set-chat-format'](null, format);
 });
 const context = vm.createContext({
+  geminiRequest, geminiBaseUrls, geminiToCompletion,
   state, mainWindow: null, providerModels: item => item.models,
   findProviderForModel: () => provider, selectProviderApiKey: () => 'test-only',
   providerBaseUrls: () => ['https://test.invalid/v1'],
@@ -64,9 +66,12 @@ const context = vm.createContext({
     requests.push({ url, body: JSON.parse(options.body) });
     const failed = failNext;
     failNext = false;
+    const payload = url.endsWith(':generateContent')
+      ? { candidates: [{ content: { parts: [{ text: 'Gemini reply' }] }, finishReason: 'STOP' }] }
+      : { output_text: 'Test reply' };
     return { ok: !failed, status: failed ? 400 : 200, statusText: failed ? 'Bad Request' : 'OK',
       headers: { get: () => 'application/json' },
-      text: async () => JSON.stringify(failed ? { error: { message: 'Test failure' } } : { output_text: 'Test reply' }) };
+      text: async () => JSON.stringify(failed ? { error: { message: 'Test failure' } } : payload) };
   }
 });
 vm.runInContext(source.slice(source.indexOf('async function directChatRequest('), source.indexOf('async function proxyChat(')), context);
@@ -110,7 +115,7 @@ async function run() {
     window.waitImages = () => chatImageQueue;
     window.chooseChatFormat = async format => { $('chatFormat').value = format; await $('chatFormat').onchange(); };
   })()`);
-  assert.deepEqual(await execute(`Array.from($('chatFormat').options, option => option.value)`), ['responses', 'chat/completions']);
+  assert.deepEqual(await execute(`Array.from($('chatFormat').options, option => option.value)`), ['responses', 'chat/completions', 'gemini']);
   assert.equal(await execute(`$('chatFormat').value`), 'responses');
   const originalRoute = JSON.stringify(state.unifiedRoute);
   failFormatSave = true;
@@ -392,6 +397,13 @@ async function run() {
   await execute(`$('chatModel').value = 'Pet model'; $('chatModel').onchange();`);
   await submit('Actual upstream Pet model');
   assert.equal(requests.at(-1).body.model, 'Pet model', 'A fetched Pet model is sent literally, never rewritten as a gateway alias');
+  await execute(`(async () => { $('clearChat').click(); $('chatFormat').value = 'gemini'; await $('chatFormat').onchange(); })()`);
+  await submit('Native Gemini chat');
+  assert.equal(state.chatFormat, 'gemini');
+  assert.equal(await execute(`$('chatFormat').selectedOptions[0].textContent`), 'Gemini');
+  assert.equal(requests.at(-1).url, 'https://test.invalid/v1beta/models/Pet%20model:generateContent');
+  assert.deepEqual(requests.at(-1).body.contents, [{ role: 'user', parts: [{ text: 'Native Gemini chat' }] }]);
+  assert.equal(await execute(`chatHistory.at(-1).content`), 'Gemini reply');
   fetchedModels = ['very-long-model-name-for-chat-format-layout-check'];
   await execute(`(async () => { $('chatKey').value = '0'; await $('chatKey').onchange(); })()`);
   await execute(`document.documentElement.style.setProperty('--panel-height', '320px'); updateChatModelLabel();`);

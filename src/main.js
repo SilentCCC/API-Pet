@@ -9,6 +9,7 @@ const { currencySettings, rememberCurrency } = require('./provider-currency');
 const { requestImage, imageData } = require('./image-generation');
 const { detectMime } = require('./image-format');
 const { prepareGatewayRequest, translateGatewayResponse } = require('./gateway-format');
+const { geminiRequest, geminiToCompletion, geminiBaseUrls } = require('./gemini-format');
 const { AccountSessions, originOf, credentialsOf } = require('./account-sessions');
 const { configureAccountSessions } = require('./account-session-context');
 const { attachNetworkDiagnostics } = require('./network-diagnostics');
@@ -218,6 +219,7 @@ function loadState() {
     const saved = JSON.parse(fs.readFileSync(dataPath(), 'utf8'));
     const oldTarget = saved.virtualModel?.target || '';
     const defaults = defaultState();
+    const chatFormat = saved.chatFormat || (saved.routingMode === 'unified' ? saved.unifiedRoute?.format : '');
     const providers = Array.isArray(saved.providers) ? saved.providers.map(normalizeProvider) : [];
     const usedKeys = new Set([saved.unifiedKey || defaults.unifiedKey]);
     const extraRouting = {};
@@ -231,7 +233,7 @@ function loadState() {
         routingEnabled: routing.routingEnabled === true,
         lanAccess: routing.lanAccess === true,
         requestFormatEnabled: routing.requestFormatEnabled === true,
-        requestFormat: routing.requestFormat === 'chat/completions' ? 'chat/completions' : 'responses',
+        requestFormat: ['chat/completions', 'gemini'].includes(routing.requestFormat) ? routing.requestFormat : 'responses',
         routingMode: ['unified', 'model', 'key'].includes(routing.routingMode) ? routing.routingMode : 'model',
         routes: routing.routes && typeof routing.routes === 'object' && !Array.isArray(routing.routes) ? routing.routes : {},
         unifiedRoute: normalizeUnifiedRoute(routing.unifiedRoute, providers),
@@ -244,11 +246,11 @@ function loadState() {
       routingEnabled: saved.routingEnabled === true,
       lanAccess: saved.lanAccess === true,
       requestFormatEnabled: saved.requestFormatEnabled === true,
-      requestFormat: saved.requestFormat === 'chat/completions' ? 'chat/completions' : 'responses',
+      requestFormat: ['chat/completions', 'gemini'].includes(saved.requestFormat) ? saved.requestFormat : 'responses',
       routingMode: ['unified', 'model', 'key'].includes(saved.routingMode) ? saved.routingMode : 'model',
       alwaysOnTop: saved.alwaysOnTop !== false,
       balanceSettings: { ...defaults.balanceSettings, ...(saved.balanceSettings || {}) },
-      chatFormat: (saved.chatFormat || (saved.routingMode === 'unified' ? saved.unifiedRoute?.format : '')) === 'chat/completions' ? 'chat/completions' : 'responses',
+      chatFormat: ['chat/completions', 'gemini'].includes(chatFormat) ? chatFormat : 'responses',
       unifiedRoute: normalizeUnifiedRoute({ ...saved.unifiedRoute, model: saved.unifiedRoute?.model || oldTarget }, providers),
       keyRoute: normalizeKeyRoute(saved.keyRoute, providers),
       ...extraRouting,
@@ -1079,10 +1081,14 @@ async function directChatRequest(input = {}) {
     ? (!requestedProviderId && requestedModel === 'Pet model' ? unifiedRouteKey(provider) : selectProviderApiKey(provider))
     : provider.apiKeys?.[requestedKeyIndex]?.key;
   if (!apiKey) throw new Error('所选 API Key 无效');
-  const format = input.format === 'chat/completions' ? 'chat/completions' : 'responses';
-  const upstreamBody = format === 'chat/completions'
-    ? { model, messages: Array.isArray(input.messages) ? input.messages : [], stream: false }
-    : { model, input: Array.isArray(input.input) ? input.input : String(input.input || ''), stream: false };
+  const format = ['chat/completions', 'gemini'].includes(input.format) ? input.format : 'responses';
+  const messages = Array.isArray(input.messages) ? input.messages : [];
+  const native = format === 'gemini' ? geminiRequest({ model, messages }) : null;
+  const endpoint = native?.endpoint || `/${format}`;
+  const upstreamBody = native?.body || (format === 'chat/completions'
+    ? { model, messages, stream: false }
+    : { model, input: Array.isArray(input.input) ? input.input : String(input.input || ''), stream: false });
+  const bases = providerBaseUrls(provider);
   const requestStartedAt = Date.now();
   recordProviderRequest(provider);
   persist();
@@ -1091,8 +1097,8 @@ async function directChatRequest(input = {}) {
     let upstream;
     let upstreamUrl;
     let lastError;
-    for (const base of providerBaseUrls(provider)) {
-      upstreamUrl = `${base}/${format}`;
+    for (const base of native ? geminiBaseUrls(bases) : bases) {
+      upstreamUrl = `${base}${endpoint}`;
       upstream = await fetch(upstreamUrl, { method: 'POST', headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' }, body: JSON.stringify(upstreamBody) });
       const contentType = upstream.headers.get('content-type') || '';
       if (upstream.ok && !contentType.toLowerCase().includes('text/html')) {
@@ -1110,6 +1116,7 @@ async function directChatRequest(input = {}) {
     const responseText = await upstream.text();
     let payload; try { payload = JSON.parse(responseText); } catch { payload = { output_text: responseText }; }
     if (!upstream.ok) throw new Error(payload?.error?.message || `${upstream.status} ${upstream.statusText}`);
+    if (native) payload = geminiToCompletion(payload, model);
     recordProviderResult(provider, requestStartedAt, true, extractUsage(payload, upstream.headers));
     mainWindow?.webContents.send('gateway-status', { status: 'success', model: requestedModel || model, target: model, provider: provider.name });
     return payload;
@@ -1145,11 +1152,12 @@ async function proxyChat(req, res, body, endpoint = '/chat/completions', routing
   if (!provider) return writeJson(res, 404, { error: { message: `No provider configured for model: ${model}`, type: 'api_pet_routing_error' } });
   const apiKey = routing.routingMode === 'key' ? selectedKeyRoute.apiKey : requestedModel === 'Pet model' ? unifiedRouteKey(provider, routing.unifiedRoute) : selectProviderApiKey(provider);
   if (!apiKey) return writeJson(res, 400, { error: { message: '统一路由所选 Key 无效，请重新选择站点、Key 和模型', type: 'api_pet_key_error' } });
+  const geminiScope = routing.requestFormatEnabled && routing.requestFormat === 'gemini' ? JSON.stringify([provider.id, model]) : undefined;
   let prepared;
   try {
     const upstreamBody = { ...body, model };
     delete upstreamBody.api_pet_provider_id;
-    prepared = prepareGatewayRequest(upstreamBody, endpoint, routing);
+    prepared = prepareGatewayRequest(upstreamBody, endpoint, routing, geminiScope);
   } catch (error) { return writeJson(res, 400, { error: { message: error.message, type: 'api_pet_format_error' } }); }
   const requestStartedAt = Date.now();
   recordProviderRequest(provider);
@@ -1158,10 +1166,12 @@ async function proxyChat(req, res, body, endpoint = '/chat/completions', routing
   try {
     const upstreamEndpoint = prepared.endpoint;
     const upstreamBody = prepared.body;
+    const bases = providerBaseUrls(provider);
+    const upstreamBases = prepared.format === 'gemini' ? geminiBaseUrls(bases) : bases;
     let upstream;
     let upstreamUrl;
     let lastError;
-    for (const base of providerBaseUrls(provider)) {
+    for (const base of upstreamBases) {
       upstreamUrl = `${base}${upstreamEndpoint}`;
       upstream = await fetch(upstreamUrl, { method: 'POST', headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' }, body: JSON.stringify(upstreamBody) });
       const contentType = upstream.headers.get('content-type') || '';
@@ -1176,7 +1186,7 @@ async function proxyChat(req, res, body, endpoint = '/chat/completions', routing
       throw new Error(`上游返回了网页而不是 API 响应: ${upstreamUrl}`);
     }
     if (upstream.ok && upstreamEndpoint !== endpoint) {
-      const result = await translateGatewayResponse(upstream, res, upstreamEndpoint, body);
+      const result = await translateGatewayResponse(upstream, res, upstreamEndpoint, body, endpoint, geminiScope, prepared.toolMappings);
       recordProviderResult(provider, requestStartedAt, result.success, extractUsage(result.payload, upstream.headers));
       mainWindow?.webContents.send('gateway-status', { status: result.success ? 'success' : 'error', model: requestedModel, target: model, provider: provider.name });
       return;
@@ -1312,7 +1322,7 @@ ipcMain.handle('chat-request', async (_e, input) => {
   catch (error) { return { ok: false, error: String(error?.message || error) }; }
 });
 ipcMain.handle('set-chat-format', (_e, format) => {
-  if (!['responses', 'chat/completions'].includes(format)) throw new Error('不支持的对话请求格式');
+  if (!['responses', 'chat/completions', 'gemini'].includes(format)) throw new Error('不支持的对话请求格式');
   const previous = state.chatFormat;
   state.chatFormat = format;
   try { persist(); }
@@ -1515,7 +1525,7 @@ ipcMain.handle('set-key-route', async (_e, route, group = 1) => {
 ipcMain.handle('set-routing-enabled', (_e, enabled, group = 1) => { const routing = group === 3 ? state.thirdRouting : group === 2 ? state.secondaryRouting : state; routing.routingEnabled = enabled === true; persist(); return safeState(); });
 ipcMain.handle('set-routing-lan-access', (_e, enabled, group = 1) => setRoutingLanAccess(enabled, group));
 ipcMain.handle('set-routing-request-format', (_e, settings, group = 1) => {
-  if (!['responses', 'chat/completions'].includes(settings?.format)) throw new Error('不支持的请求格式');
+  if (!['responses', 'chat/completions', 'gemini'].includes(settings?.format)) throw new Error('不支持的请求格式');
   const routing = group === 3 ? state.thirdRouting : group === 2 ? state.secondaryRouting : state;
   const previous = { requestFormatEnabled: routing.requestFormatEnabled, requestFormat: routing.requestFormat };
   routing.requestFormatEnabled = settings.enabled === true;

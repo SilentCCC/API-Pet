@@ -1,6 +1,8 @@
 // Optional translation at the gateway boundary. Same-format traffic never enters
 // this module's response translator, so provider extensions still pass through.
-const { randomUUID } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
+const { geminiRequest, geminiToCompletion, GeminiCompletion } = require('./gemini-format');
+const { GeminiGrounding } = require('./gemini-grounding');
 
 function formatError(message) {
   const error = new Error(`请求格式转换：${message}`);
@@ -117,7 +119,78 @@ function responsesToChat(body) {
   if (body.stream) result.stream_options = { include_usage: true };
   return result;
 }
-function prepareGatewayRequest(body, endpoint, routing) {
+// Responses tool namespaces become distinct Gemini function names. Keep the reverse mapping per request.
+function mapGeminiTools(request) {
+  const mappings = new Map();
+  const isWebSearch = tool => ['web_search', 'web_search_2025_08_26', 'web_search_preview', 'web_search_preview_2025_03_11'].includes(tool?.type);
+  let hasWebSearch = false;
+  let googleSearch = false;
+  const nativeName = (namespace, name) => {
+    if (typeof name !== 'string' || !name || (namespace != null && typeof namespace !== 'string')) unsupported('工具名称');
+    if (!namespace) return name;
+    const prefix = (namespace + '__' + name).replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 50);
+    const hash = createHash('sha256').update(JSON.stringify([namespace, name])).digest('hex').slice(0, 10);
+    return 'ns_' + prefix + '_' + hash;
+  };
+  const register = (tool, namespace, namespaceDescription) => {
+    if (!['function', 'custom'].includes(tool?.type)) unsupported('工具 ' + tool?.type);
+    const alias = nativeName(namespace, tool.name);
+    if (mappings.has(alias)) throw formatError('Gemini 工具名称冲突：' + tool.name);
+    mappings.set(alias, { name: tool.name, namespace, custom: tool.type === 'custom' });
+    const description = [namespaceDescription, tool.description, tool.format?.type === 'grammar' && tool.format.definition].filter(Boolean).join('\n');
+    if (tool.type === 'function') return { ...tool, name: alias, description };
+    return { type: 'function', name: alias, description, parameters: {
+      type: 'object', properties: { input: { type: 'string', description: 'Raw text input for this tool' } }, required: ['input']
+    } };
+  };
+  if (request.tools != null && !Array.isArray(request.tools)) unsupported('tools');
+  if (request.tools) request.tools = request.tools.flatMap(tool => {
+    if (isWebSearch(tool)) {
+      hasWebSearch = true;
+      if (request.tool_choice === 'none' || tool.external_web_access === false) return [];
+      if (Object.values(tool.filters ?? {}).some(value => Array.isArray(value) ? value.length : value != null)) unsupported('Gemini 网页搜索的域名限制');
+      if (Object.entries(tool.user_location ?? {}).some(([key, value]) => key !== 'type' && value != null)) unsupported('Gemini 网页搜索的指定位置');
+      googleSearch = true;
+      return [];
+    }
+    if (tool?.type !== 'namespace') return [register(tool)];
+    if (typeof tool.name !== 'string' || !tool.name || !Array.isArray(tool.tools)) unsupported('工具 namespace 的定义');
+    return tool.tools.map(member => register(member, tool.name, tool.description));
+  });
+  if (isWebSearch(request.tool_choice) || (hasWebSearch && request.tool_choice === 'required' && !request.tools?.length)) {
+    throw formatError('Gemini 网页搜索由上游按需触发，无法强制执行搜索');
+  }
+  if (['function', 'custom'].includes(request.tool_choice?.type)) {
+    const { name, namespace } = request.tool_choice;
+    request.tool_choice = { type: 'function', name: nativeName(namespace, name) };
+  }
+  if (Array.isArray(request.input)) request.input = request.input.map(item => {
+    if (item?.type === 'function_call') return { ...item, name: nativeName(item.namespace, item.name) };
+    if (item?.type === 'custom_tool_call') return { ...item, type: 'function_call', name: nativeName(item.namespace, item.name), arguments: JSON.stringify({ input: item.input }) };
+    if (item?.type === 'custom_tool_call_output') return { ...item, type: 'function_call_output' };
+    return item;
+  });
+  return { toolMappings: mappings, googleSearch };
+}
+
+function prepareGatewayRequest(body, endpoint, routing, scope) {
+  if (routing.requestFormatEnabled === true && routing.requestFormat === 'gemini') {
+    if (endpoint === '/chat/completions') return geminiRequest(body, { scope });
+    // Client metadata is local to the Responses request and has no Gemini mapping.
+    const { client_metadata: _clientMetadata, include, reasoning, ...request } = body;
+    if (include != null && (!Array.isArray(include) || include.some(item => !['reasoning.encrypted_content', 'web_search_call.action.sources'].includes(item)))) unsupported('include');
+    if (reasoning) checkFields(reasoning, ['effort', 'summary']);
+    if (Array.isArray(request.input)) request.input = request.input.filter(item => {
+      if (item?.type === 'web_search_call') return false;
+      if (item?.type !== 'reasoning') return true;
+      if (item.encrypted_content) unsupported('加密推理记录');
+      return false;
+    });
+    const { toolMappings, googleSearch } = mapGeminiTools(request);
+    const prepared = geminiRequest(responsesToChat({ ...request, ...(reasoning?.effort ? { reasoning: { effort: reasoning.effort } } : {}) }),
+      { scope, googleSearch, includeThoughts: Boolean(reasoning?.summary) });
+    return { ...prepared, toolMappings };
+  }
   const target = routing.requestFormatEnabled === true ? `/${routing.requestFormat === 'chat/completions' ? 'chat/completions' : 'responses'}` : endpoint;
   return { endpoint: target, body: target === endpoint ? body : target === '/responses' ? chatToResponses(body) : responsesToChat(body) };
 }
@@ -152,7 +225,19 @@ function responsesToCompletion(payload) {
   const finish = payload.status === 'incomplete' ? payload.incomplete_details?.reason === 'content_filter' ? 'content_filter' : 'length' : tools.length ? 'tool_calls' : 'stop';
   return { id: payload.id || `chatcmpl_${randomUUID()}`, object: 'chat.completion', created: payload.created_at ?? Math.floor(Date.now() / 1000), model: payload.model || '', choices: [{ index: 0, message, finish_reason: finish, logprobs: null }], ...(payload.usage ? { usage: usageFor(payload.usage, false) } : {}) };
 }
-function completionToResponse(payload) {
+function responseToolFields(name, toolMappings) {
+  const mapped = toolMappings?.get(name);
+  return { name: mapped?.name ?? name, ...(mapped?.namespace ? { namespace: mapped.namespace } : {}),
+    ...(mapped?.custom ? { type: 'custom_tool_call', input: '' } : { type: 'function_call', arguments: '' }) };
+}
+
+function customToolInput(args) {
+  const input = JSON.parse(args).input;
+  if (typeof input !== 'string') throw new Error('上游 Gemini 的自定义工具调用缺少文本输入');
+  return input;
+}
+
+function completionToResponse(payload, toolMappings) {
   if (payload.error) return { error: payload.error };
   if (payload.choices?.length !== 1) throw new Error('上游 Chat Completions 响应必须包含一个 choice');
   const choice = payload.choices[0];
@@ -170,7 +255,10 @@ function completionToResponse(payload) {
   if (content.length) result.output.push({ id: `msg_${randomUUID()}`, type: 'message', role: 'assistant', status: result.status === 'completed' ? 'completed' : 'incomplete', content });
   for (const tool of message.tool_calls || []) {
     if (tool.type !== 'function') unsupported(`输出工具 ${tool.type}`);
-    result.output.push({ id: `fc_${randomUUID()}`, type: 'function_call', status: 'completed', call_id: tool.id, name: tool.function.name, arguments: tool.function.arguments });
+    const fields = responseToolFields(tool.function.name, toolMappings);
+    if (fields.type === 'custom_tool_call') fields.input = customToolInput(tool.function.arguments);
+    else fields.arguments = tool.function.arguments;
+    result.output.push({ id: `fc_${randomUUID()}`, status: 'completed', call_id: tool.id, ...fields });
   }
   if (message.audio) unsupported('音频输出');
   if (payload.usage) result.usage = usageFor(payload.usage, true);
@@ -217,7 +305,7 @@ async function sendSse(res, data, event) {
   }
 }
 class ResponseStream {
-  constructor(res) { this.res = res; this.response = responseShell(); this.sequence = 0; this.started = false; this.tools = new Map(); this.parts = new Map(); }
+  constructor(res, toolMappings) { this.res = res; this.toolMappings = toolMappings; this.response = responseShell(); this.sequence = 0; this.started = false; this.tools = new Map(); this.parts = new Map(); }
   async emit(type, data) { await sendSse(this.res, { type, sequence_number: this.sequence++, ...data }, type); }
   async start(payload) {
     if (this.started) return;
@@ -264,16 +352,42 @@ class ResponseStream {
         if (tool.type && tool.type !== 'function') unsupported(`输出工具 ${tool.type}`);
         if (!this.tools.has(tool.index)) this.tools.set(tool.index, { id: `fc_${randomUUID()}`, type: 'function_call', status: 'in_progress', call_id: tool.id || `call_${randomUUID()}`, name: '', arguments: '' });
         const item = this.tools.get(tool.index);
-        if (tool.function?.name) item.name += tool.function.name;
+        if (tool.function?.name) {
+          if (this.toolMappings) {
+            const fields = responseToolFields(tool.function.name, this.toolMappings);
+            if (fields.type === 'custom_tool_call') delete item.arguments;
+            Object.assign(item, fields);
+          }
+          else item.name += tool.function.name;
+        }
         if (tool.id) item.call_id = tool.id;
         if (tool.function?.arguments) {
           if (!item.name) throw new Error('上游工具调用缺少函数名称');
           if (!this.response.output.includes(item)) await this.addItem(item);
-          item.arguments += tool.function.arguments;
-          await this.emit('response.function_call_arguments.delta', { item_id: item.id, output_index: this.response.output.indexOf(item), delta: tool.function.arguments });
+          const custom = item.type === 'custom_tool_call';
+          const delta = custom ? customToolInput(tool.function.arguments) : tool.function.arguments;
+          if (custom) item.input += delta;
+          else item.arguments += delta;
+          const event = custom ? 'response.custom_tool_call_input.delta' : 'response.function_call_arguments.delta';
+          await this.emit(event, { item_id: item.id, output_index: this.response.output.indexOf(item), delta });
         }
       }
       if (choice.finish_reason) this.finishReason = choice.finish_reason;
+    }
+  }
+  async addGrounding(grounding) {
+    const outputIndex = this.messageIndex;
+    const contentIndex = this.parts.get('output_text');
+    const item = this.response.output[outputIndex];
+    const part = item?.content[contentIndex];
+    const { search, annotations } = grounding.result(part?.text);
+    if (search) await this.addItem(search);
+    if (!part) return;
+    for (const annotation of annotations) {
+      const annotationIndex = part.annotations.length;
+      part.annotations.push(annotation);
+      await this.emit('response.output_text.annotation.added', { item_id: item.id, output_index: outputIndex,
+        content_index: contentIndex, annotation_index: annotationIndex, annotation });
     }
   }
   async finish() {
@@ -286,13 +400,14 @@ class ResponseStream {
     response.status = ['length', 'content_filter'].includes(this.finishReason) ? 'incomplete' : 'completed';
     if (response.status === 'incomplete') response.incomplete_details = { reason: this.finishReason === 'length' ? 'max_output_tokens' : 'content_filter' };
     for (const [index, item] of response.output.entries()) {
-      if (item.status) item.status = response.status === 'completed' ? 'completed' : 'incomplete';
+      if (item.status && item.type !== 'web_search_call') item.status = response.status === 'completed' ? 'completed' : 'incomplete';
       if (item.type === 'message') for (const [contentIndex, part] of item.content.entries()) {
         const key = part.type === 'refusal' ? 'refusal' : 'text';
         await this.emit(`response.${part.type}.done`, { item_id: item.id, output_index: index, content_index: contentIndex, [key]: part[key], ...(key === 'text' ? { logprobs: [] } : {}) });
         await this.emit('response.content_part.done', { item_id: item.id, output_index: index, content_index: contentIndex, part });
       }
       if (item.type === 'function_call') await this.emit('response.function_call_arguments.done', { item_id: item.id, output_index: index, arguments: item.arguments, name: item.name });
+      if (item.type === 'custom_tool_call') await this.emit('response.custom_tool_call_input.done', { item_id: item.id, output_index: index, input: item.input });
       if (item.type === 'reasoning') {
         await this.emit('response.reasoning_summary_text.done', { item_id: item.id, output_index: index, summary_index: 0, text: item.summary[0].text });
         await this.emit('response.reasoning_summary_part.done', { item_id: item.id, output_index: index, summary_index: 0, part: item.summary[0] });
@@ -368,7 +483,73 @@ class CompletionStream {
     return this.final;
   }
 }
-async function translateGatewayResponse(upstream, res, upstreamEndpoint, clientBody) {
+async function translateGeminiResponse(upstream, res, clientEndpoint, clientBody, scope, toolMappings) {
+  const responses = clientEndpoint === '/responses';
+  const type = upstream.headers.get('content-type') || '';
+  const nativeStream = type.includes('text/event-stream');
+  const grounding = responses ? new GeminiGrounding(clientBody.include?.includes('web_search_call.action.sources')) : null;
+  if (!clientBody.stream) {
+    if (nativeStream) throw new Error('上游对非流式请求返回了流式响应');
+    const native = await upstream.json();
+    const payload = geminiToCompletion(native, clientBody.model, scope);
+    let result = payload;
+    if (grounding) {
+      grounding.read(native);
+      result = completionToResponse(payload, toolMappings);
+      const part = result.output.find(item => item.type === 'message')?.content.find(item => item.type === 'output_text');
+      const { search, annotations } = grounding.result(part?.text);
+      if (search) result.output.unshift(search);
+      if (part) part.annotations = annotations;
+    }
+    res.writeHead(upstream.status, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+    res.end(JSON.stringify(result));
+    return { payload, success: true };
+  }
+
+  const completion = new GeminiCompletion(clientBody.model, scope);
+  const stream = responses ? new ResponseStream(res, toolMappings) : null;
+  const headers = { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'Access-Control-Allow-Origin': '*' };
+  const sendChatChunk = (choices, usage) => sendSse(res, { id: completion.id, model: completion.model, created: completion.created,
+    object: 'chat.completion.chunk', choices, ...(usage ? { usage } : {}) });
+  const sendChatDelta = (delta, finish = null) => sendChatChunk([{ index: 0, delta, finish_reason: finish }]);
+  const sendChunk = async payload => {
+    const chunk = completion.chunk(payload);
+    grounding?.read(payload);
+    if (stream) await stream.chunk(chunk);
+    else if (Object.keys(chunk.choices[0]?.delta || {}).length) await sendChatDelta(chunk.choices[0].delta);
+  };
+  const fallbackPayload = nativeStream ? undefined : await upstream.json();
+  res.writeHead(upstream.status, headers);
+  try {
+    if (!stream) await sendChatDelta({ role: 'assistant', content: '' });
+    if (nativeStream) {
+      for await (const data of sseRecords(upstream.body, res)) {
+        if (data === '[DONE]') break;
+        await sendChunk(JSON.parse(data));
+      }
+    } else await sendChunk(fallbackPayload);
+    completion.finish();
+    if (stream) {
+      await stream.addGrounding(grounding);
+      await stream.finish();
+    } else {
+      await sendChatDelta({}, completion.finishReason);
+      if (clientBody.stream_options?.include_usage && completion.usage) await sendChatChunk([], completion.usage);
+      await sendSse(res, '[DONE]');
+    }
+    res.end();
+  } catch (error) {
+    if (!res.destroyed) {
+      if (stream) await stream.emit('response.failed', { response: { ...stream.response, status: 'failed', error: { code: 'api_pet_format_error', message: error.message } } });
+      else { await sendSse(res, { error: { message: error.message, type: 'api_pet_format_error' } }); await sendSse(res, '[DONE]'); }
+      res.end();
+    }
+    throw error;
+  }
+  return { payload: { usage: completion.usage }, success: true };
+}
+async function translateGatewayResponse(upstream, res, upstreamEndpoint, clientBody, clientEndpoint, scope, toolMappings) {
+  if (upstreamEndpoint.startsWith('/v1beta/models/')) return translateGeminiResponse(upstream, res, clientEndpoint, clientBody, scope, toolMappings);
   const responses = upstreamEndpoint === '/chat/completions';
   const type = upstream.headers.get('content-type') || '';
   if (!type.includes('text/event-stream')) {

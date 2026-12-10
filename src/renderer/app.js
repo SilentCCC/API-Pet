@@ -716,7 +716,7 @@ function renderRoutingGroup(group) {
   };
   $('routingEnabled').checked = enabled;
   $('routingRequestFormatEnabled').checked = routing.requestFormatEnabled === true;
-  $('routingRequestFormat').value = routing.requestFormat === 'chat/completions' ? 'chat/completions' : 'responses';
+  $('routingRequestFormat').value = ['chat/completions', 'gemini'].includes(routing.requestFormat) ? routing.requestFormat : 'responses';
   $('routingRequestFormat').disabled = routing.requestFormatEnabled !== true;
   $('routingLanAccess').checked = routing.lanAccess === true;
   $('lanAddresses').classList.toggle('hidden', routing.lanAccess !== true);
@@ -1154,7 +1154,8 @@ function clearChatContext() {
   $('chatInput').focus();
 }
 function currentChatFormat() {
-  return appState?.chatFormat === 'chat/completions' ? 'chat/completions' : 'responses';
+  const format = appState?.chatFormat;
+  return ['chat/completions', 'gemini'].includes(format) ? format : 'responses';
 }
 function currentChatModel() {
   const site = getChatSite();
@@ -1831,7 +1832,8 @@ window.addEventListener('DOMContentLoaded', async () => {
       toggle.disabled = true; select.disabled = true;
       try {
         appState = await window.apiPet.setRoutingRequestFormat(settings, group);
-        toast(`路由设置${group}${settings.enabled ? `已指定请求格式：${settings.format}` : '已跟随客户端请求格式'}`);
+        const formatLabel = select.selectedOptions[0].textContent;
+        toast(`路由设置${group}${settings.enabled ? `已指定请求格式：${formatLabel}` : '已跟随客户端请求格式'}`);
       } catch (error) { toast(String(error.message || error)); }
       finally { toggle.disabled = false; renderMode(); }
     };

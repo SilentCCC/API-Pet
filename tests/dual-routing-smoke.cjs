@@ -124,6 +124,10 @@ async function run() {
   await execute(`$('routingRequestFormatEnabled').click()`);
   await until(`!$('routingRequestFormatEnabled').disabled && appState.requestFormatEnabled===true`);
   assert.equal(state.requestFormat, 'responses');
+  await execute(`$('routingRequestFormat').value='gemini'; $('routingRequestFormat').dispatchEvent(new Event('change'))`);
+  await until(`!$('routingRequestFormat').disabled && appState.requestFormat==='gemini'`);
+  assert.equal(await execute(`$('routingRequestFormat').selectedOptions[0].textContent`), 'Gemini');
+  assert.equal(saved.requestFormat, 'gemini');
   assert.equal(state.secondaryRouting.requestFormat, 'chat/completions');
   await execute(`$('routingRequestFormatEnabled2').click()`);
   await until(`!$('routingRequestFormatEnabled2').disabled && !appState.secondaryRouting.requestFormatEnabled`);
